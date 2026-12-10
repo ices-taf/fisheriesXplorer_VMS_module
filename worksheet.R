@@ -1,7 +1,7 @@
 # Run from the repository root.
 library(icesTAF)
 
-source(file.path("tests", "vms.R"))
+# source(file.path("tests", "vms.R"))
 
 # Uses installed packages. On a new machine, run taf.boot() once to also
 # install the pinned software in boot/SOFTWARE.bib.

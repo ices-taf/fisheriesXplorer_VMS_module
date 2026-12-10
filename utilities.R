@@ -86,68 +86,46 @@ vms_bundle_filename <- function(selected_ecoregion, vms_layer) {
   }
 }
 
-vms_bundle_content <- function(selected_ecoregion, vms_layer) {
+vms_bundle_content <- function(selected_ecoregion, vms_layer, output_directory = "output") {
   function(file) {
-    ecoregion <- selected_ecoregion()
-    acronym <- get_ecoregion_acronym(ecoregion)
-    shp_zip_path <- system.file(
-      "extdata", paste0("vms_", vms_layer, "_", acronym, ".zip"),
-      package = "fisheriesXplorer"
+    acronym <- get_ecoregion_acronym(selected_ecoregion())
+    shp_zip_path <- file.path(
+      output_directory, "shapefiles", paste0("vms_", vms_layer, "_", acronym, ".zip")
     )
-    if (shp_zip_path == "") {
+    if (!file.exists(shp_zip_path)) {
       stop("Could not find shapefile zip for ", acronym, " and layer ", vms_layer)
     }
-    td <- tempfile("status_bundle_")
-    dir.create(td, showWarnings = FALSE)
-    on.exit(unlink(td, recursive = TRUE, force = TRUE), add = TRUE)
-
-    disc_path_fx <- file.path(td, "Disclaimer_fisheriesXplorer.txt")
-    disc_url_fx <- "https://raw.githubusercontent.com/ices-tools-prod/disclaimers/master/Disclaimer_fisheriesXplorer.txt"
-    if (!safe_download(disc_url_fx, disc_path_fx)) {
-      writeLines(c(
-        "Disclaimer for fisheriesXplorer.",
-        "The official disclaimer could not be fetched automatically.",
-        paste("Please see:", disc_url_fx)
-      ), con = disc_path_fx)
+    images <- list.files(file.path(output_directory, "vms"), full.names = TRUE)
+    images <- images[startsWith(basename(images), paste0(acronym, "_", vms_layer, "_")) &
+                       tools::file_ext(images) == "png"]
+    disclaimers <- file.path("inst", "app", "www", c(
+      "Disclaimer_fisheriesXplorer.txt", "Disclaimer_VMS.txt"
+    ))
+    if (!all(file.exists(disclaimers))) {
+      stop("The bundled fisheriesXplorer/VMS disclaimers are missing.")
     }
-    disc_path_vms <- file.path(td, "Disclaimer_VMS.txt")
-    disc_url_vms <- "https://raw.githubusercontent.com/ices-tools-prod/disclaimers/master/disclaimer_vms_data_ouput.txt"
-    if (!safe_download(disc_url_vms, disc_path_vms)) {
-      writeLines(c(
-        "Disclaimer for VMS data output.",
-        "The official disclaimer could not be fetched automatically.",
-        paste("Please see:", disc_url_vms)
-      ), con = disc_path_vms)
+    if (length(images) == 0) {
+      stop("No plot files available for ", acronym, " and layer ", vms_layer)
     }
-    match_pattern <- paste0(acronym, "_", vms_layer, "_")
-    image_path <- app_sys("app/www/vms")
-    vms_files <- list.files(image_path)
-    required_files <- vms_files[str_starts(vms_files, pattern = match_pattern)]
-    image_path <- paste(image_path, required_files, sep = "/")
-    files_to_zip <- c(shp_zip_path, disc_path_fx, disc_path_vms, image_path)
-    if (requireNamespace("zip", quietly = TRUE) && "zipr" %in% getNamespaceExports("zip")) {
-      zipr(zipfile = file, files = files_to_zip)
-    } else {
-      owd <- setwd(td)
-      on.exit(setwd(owd), add = TRUE)
-      zip(zipfile = file, files = basename(files_to_zip))
-    }
+    zip::zipr(file, c(shp_zip_path, disclaimers, images))
   }
 }
 
-render_vms <- function(ecoregion, gear, vms_layer, ns) {
+render_vms <- function(ecoregion, gear, vms_layer, ns, output_directory = "output") {
   eco_acronym <- get_ecoregion_acronym(ecoregion)
-  gear_name <- str_replace_all(tolower(gear), " ", "_")
+  gear_name <- gsub(" ", "_", tolower(gear))
   file_name <- paste0(eco_acronym, "_", vms_layer, "_", gear_name, ".png")
-  webpath <- file.path("www/vms", file_name)
-  file_systempath <- app_sys("app/www/vms", file_name)
-  validate(
-    need(file.exists(file_systempath),
+  file_systempath <- file.path(output_directory, "vms", file_name)
+  shiny::validate(
+    shiny::need(file.exists(file_systempath),
          paste("No data available for", gear, "in the", ecoregion, "ecoregion"))
   )
-  tags$img(
+  shiny::tags$img(
     id = ns(paste0("vms_", vms_layer, "_layer")),
-    src = webpath, style = "width: 100%; cursor: pointer;",
+    src = paste0("vms-plots/", file_name), class = "fx-vms-map",
+    alt = paste(ecoregion, vms_layer, gear),
+    tabindex = "0", role = "button", title = "Open or close fullscreen map",
+    onkeydown = "if(event.key==='Enter'||event.key===' '){event.preventDefault();toggleFullScreen(this);}",
     onclick = "toggleFullScreen(this)"
   )
 }

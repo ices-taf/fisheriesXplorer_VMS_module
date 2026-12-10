@@ -1,0 +1,43 @@
+/* Bootstrap 5 bridge and preview-only styles; upstream stylesheet is unchanged. */
+.navbar {
+  background: linear-gradient(#00438f, #002B5F 60%, #002552);
+}
+.navbar .navbar-brand, .navbar .nav-link {
+  color: white;
+}
+.navbar .nav-link.active, .navbar .nav-link:hover {
+  background-color: #00B6F1;
+  color: #002B5F;
+}
+.navbar-brand small {
+  font-size: 0.65em;
+}
+.fx-region-selector {
+  max-width: 550px;
+  margin: 20px auto 0;
+}
+.card-header {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.5rem;
+}
+.fx-vms-map {
+  display: block;
+  width: 100%;
+  height: auto;
+  margin: auto;
+  cursor: zoom-in;
+}
+.fx-vms-map:fullscreen {
+  height: 100vh;
+  object-fit: contain;
+  background: white;
+  cursor: zoom-out;
+}
+@media (max-width: 767px) {
+  .fx-header-center {
+    flex-wrap: wrap;
+  }
+}
