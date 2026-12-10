@@ -1,3 +1,414 @@
+# Shared functions; sourcing this file does not run the analysis.
+
+if (dir.exists(file.path("boot", "library"))) {
+  .libPaths(c(file.path("boot", "library"), .libPaths()))
+}
+
+validate_vms_snapshot <- function(snapshot, config) {
+  if (!is.list(snapshot) ||
+      !all(c("effort", "sar", "land", "config", "provenance") %in% names(snapshot))) {
+    stop("Incomplete VMS boot snapshot; restore an archived snapshot or rerun boot.")
+  }
+  if (!identical(snapshot$config, config)) {
+    stop("VMS snapshot settings differ from boot/data/config/settings.R. ",
+         "Restore matching settings or explicitly refresh the VMS boot snapshot.")
+  }
+  if (!setequal(names(snapshot$effort), config$ecoregions) ||
+      !setequal(names(snapshot$sar), setdiff(config$ecoregions, config$sar_exclusions))) {
+    stop("The VMS snapshot is missing configured ecoregions.")
+  }
+  for (type in c("effort", "sar")) {
+    required <- if (type == "effort") {
+      c("fishing_category_FO", "mw_fishinghours", "wkt")
+    } else {
+      c("surface_sar", "subsurface_sar", "wkt")
+    }
+    for (region in names(snapshot[[type]])) {
+      dat <- snapshot[[type]][[region]]
+      if (!is.data.frame(dat) || (nrow(dat) > 0 && !all(required %in% names(dat)))) {
+        stop("Invalid ", type, " response in the VMS snapshot for ", region)
+      }
+    }
+  }
+  if (!inherits(snapshot$land, "sf")) {
+    stop("The VMS snapshot does not contain a spatial land background.")
+  }
+  invisible(TRUE)
+}
+
+vms_plot_index <- function(effort_maps, sar_maps) {
+  index <- data.frame(
+    type = character(), region = character(),
+    category = character(), filename = character()
+  )
+  maps <- list(effort = effort_maps, sar = sar_maps)
+  for (type in names(maps)) {
+    for (region in names(maps[[type]])) {
+      dat <- maps[[type]][[region]]
+      if (nrow(dat) == 0) {
+        next
+      }
+      if (type == "effort") {
+        values <- dat$mw_fishinghours
+        categories <- dat$fishing_category_FO
+        order <- c("Static gears", "Pelagic trawls and seines",
+                   "Bottom otter trawls", "Bottom seines", "Dredges", "Beam trawls")
+      } else {
+        values <- as.numeric(dat$sar)
+        categories <- tolower(dat$layer)
+        order <- c("surface", "subsurface")
+      }
+      available <- intersect(order, unique(categories[is.finite(values) & values > 0]))
+      if (length(available) == 0) {
+        next
+      }
+      acronym <- get_ecoregion_acronym(region)
+      if (is.na(acronym)) {
+        stop("Unknown ecoregion: ", region)
+      }
+      available <- c("all", available)
+      index <- rbind(index, data.frame(
+        type = type, region = region, category = available,
+        filename = paste0(acronym, "_", type, "_",
+                          gsub(" ", "_", tolower(available)), ".png")
+      ))
+    }
+  }
+  index
+}
+
+vms_bundle_filename <- function(selected_ecoregion, vms_layer) {
+  function() {
+    ecoregion <- selected_ecoregion()
+    acronym <- get_ecoregion_acronym(ecoregion)
+    date_tag <- format(Sys.Date(), "%d-%b-%y")
+    paste0("vms_", vms_layer, "_data_bundle_", acronym, "_", date_tag, ".zip")
+  }
+}
+
+vms_bundle_content <- function(selected_ecoregion, vms_layer) {
+  function(file) {
+    ecoregion <- selected_ecoregion()
+    acronym <- get_ecoregion_acronym(ecoregion)
+    shp_zip_path <- system.file(
+      "extdata", paste0("vms_", vms_layer, "_", acronym, ".zip"),
+      package = "fisheriesXplorer"
+    )
+    if (shp_zip_path == "") {
+      stop("Could not find shapefile zip for ", acronym, " and layer ", vms_layer)
+    }
+    td <- tempfile("status_bundle_")
+    dir.create(td, showWarnings = FALSE)
+    on.exit(unlink(td, recursive = TRUE, force = TRUE), add = TRUE)
+
+    disc_path_fx <- file.path(td, "Disclaimer_fisheriesXplorer.txt")
+    disc_url_fx <- "https://raw.githubusercontent.com/ices-tools-prod/disclaimers/master/Disclaimer_fisheriesXplorer.txt"
+    if (!safe_download(disc_url_fx, disc_path_fx)) {
+      writeLines(c(
+        "Disclaimer for fisheriesXplorer.",
+        "The official disclaimer could not be fetched automatically.",
+        paste("Please see:", disc_url_fx)
+      ), con = disc_path_fx)
+    }
+    disc_path_vms <- file.path(td, "Disclaimer_VMS.txt")
+    disc_url_vms <- "https://raw.githubusercontent.com/ices-tools-prod/disclaimers/master/disclaimer_vms_data_ouput.txt"
+    if (!safe_download(disc_url_vms, disc_path_vms)) {
+      writeLines(c(
+        "Disclaimer for VMS data output.",
+        "The official disclaimer could not be fetched automatically.",
+        paste("Please see:", disc_url_vms)
+      ), con = disc_path_vms)
+    }
+    match_pattern <- paste0(acronym, "_", vms_layer, "_")
+    image_path <- app_sys("app/www/vms")
+    vms_files <- list.files(image_path)
+    required_files <- vms_files[str_starts(vms_files, pattern = match_pattern)]
+    image_path <- paste(image_path, required_files, sep = "/")
+    files_to_zip <- c(shp_zip_path, disc_path_fx, disc_path_vms, image_path)
+    if (requireNamespace("zip", quietly = TRUE) && "zipr" %in% getNamespaceExports("zip")) {
+      zipr(zipfile = file, files = files_to_zip)
+    } else {
+      owd <- setwd(td)
+      on.exit(setwd(owd), add = TRUE)
+      zip(zipfile = file, files = basename(files_to_zip))
+    }
+  }
+}
+
+render_vms <- function(ecoregion, gear, vms_layer, ns) {
+  eco_acronym <- get_ecoregion_acronym(ecoregion)
+  gear_name <- str_replace_all(tolower(gear), " ", "_")
+  file_name <- paste0(eco_acronym, "_", vms_layer, "_", gear_name, ".png")
+  webpath <- file.path("www/vms", file_name)
+  file_systempath <- app_sys("app/www/vms", file_name)
+  validate(
+    need(file.exists(file_systempath),
+         paste("No data available for", gear, "in the", ecoregion, "ecoregion"))
+  )
+  tags$img(
+    id = ns(paste0("vms_", vms_layer, "_layer")),
+    src = webpath, style = "width: 100%; cursor: pointer;",
+    onclick = "toggleFullScreen(this)"
+  )
+}
+
+plot_effort_map_app <- function(effort, ecoregion_name, ecoregion_shape, land_shape,
+                                fishing_category, crs, data_update_date, yr) {
+  ecoregion_shape <- st_transform(ecoregion_shape, crs = crs)
+  box <- st_bbox(ecoregion_shape)
+  xlims <- c(box[1], box[3])
+  ylims <- c(box[2], box[4])
+
+  if (fishing_category != "all") {
+    effort <- effort %>% filter(fishing_category_FO == fishing_category)
+  }
+  effort <- effort %>%
+    filter(!is.na(mw_fishinghours), is.finite(mw_fishinghours), mw_fishinghours > 0)
+  if (nrow(effort) == 0) {
+    message("No effort data for ", ecoregion_name, " / ", fishing_category)
+    return(NULL)
+  }
+  effort <- effort %>%
+    mutate(effort_breaks = icesFO:::get_map_breaks(mw_fishinghours))
+
+  p <- ggplot() +
+    geom_sf(data = ecoregion_shape, color = "grey30", fill = "transparent") +
+    geom_sf(data = land_shape, fill = "grey85", color = "grey60") +
+    geom_sf(data = effort, aes(fill = effort_breaks, colour = effort_breaks), linewidth = 0.05) +
+    scale_fill_viridis_d(
+      name = "MW Fishing Hours", direction = -1, option = "A",
+      guide = guide_legend(reverse = TRUE)
+    ) +
+    scale_colour_viridis_d(direction = -1, option = "A", guide = "none") +
+    theme_bw(base_size = 15) +
+    theme(
+      panel.background = element_rect(fill = "#d6e8f7", colour = NA),
+      plot.background = element_rect(fill = "white", colour = NA),
+      panel.grid.major = element_line(color = "grey70", linewidth = 0.3),
+      axis.title.x = element_blank(),
+      axis.title.y = element_blank()
+    ) +
+    coord_sf(crs = crs, xlim = xlims, ylim = ylims) +
+    labs(caption = paste0("Natural Earth and ICES VMS Data \nVMS data updated ", data_update_date)) +
+    ggtitle(
+      paste0("Average MW Fishing hours ", paste(yr - 3, yr, sep = "-")),
+      subtitle = paste0(ecoregion_name, ": ", fishing_category)
+    )
+  if (fishing_category == "all") {
+    p <- p +
+      facet_wrap(~fishing_category_FO) +
+      theme(strip.text = element_text(size = 11)) +
+      ggtitle(
+        paste0("Average MW Fishing hours ", paste(yr - 3, yr, sep = "-")),
+        subtitle = paste0(ecoregion_name, ": All gears")
+      )
+  }
+  p
+}
+
+plot_sar_map_app <- function(sar_data, ecoregion_name, ecoregion_shape, land_shape,
+                             sar_layer, crs, data_update_date, yr) {
+  sar_data <- sar_data %>%
+    mutate(sar = as.numeric(sar), layer = tolower(layer))
+  if (sar_layer != "all") {
+    legend_name <- paste0(stringr::str_to_title(sar_layer), " Swept\nArea Ratio")
+    sar_data <- sar_data %>% filter(layer == sar_layer)
+  } else {
+    legend_name <- "Swept\nArea Ratio"
+  }
+  sar_data <- sar_data %>% filter(!is.na(sar), is.finite(sar), sar > 0)
+  if (nrow(sar_data) == 0) {
+    message("No SAR data for ", ecoregion_name, " / ", sar_layer)
+    return(NULL)
+  }
+  sar_data <- sar_data %>%
+    mutate(
+      layer = factor(layer, levels = c("surface", "subsurface")),
+      sar_breaks = icesFO:::get_map_breaks(sar)
+    )
+  ecoregion_shape <- st_transform(ecoregion_shape, crs = crs)
+  box <- st_bbox(ecoregion_shape)
+  xlims <- c(box[1], box[3])
+  ylims <- c(box[2], box[4])
+
+  p <- ggplot() +
+    geom_sf(data = ecoregion_shape, color = "grey30", fill = "transparent") +
+    geom_sf(data = land_shape, fill = "grey85", color = "grey60") +
+    geom_sf(data = sar_data, aes(fill = sar_breaks, colour = sar_breaks), linewidth = 0.05) +
+    scale_fill_viridis_d(
+      name = legend_name, direction = -1, option = "A",
+      guide = guide_legend(reverse = TRUE)
+    ) +
+    scale_colour_viridis_d(direction = -1, option = "A", guide = "none") +
+    theme_bw(base_size = 15) +
+    theme(
+      panel.background = element_rect(fill = "#d6e8f7", colour = NA),
+      plot.background = element_rect(fill = "white", colour = NA),
+      panel.grid.major = element_line(color = "grey70", linewidth = 0.3),
+      axis.title.x = element_blank(),
+      axis.title.y = element_blank()
+    ) +
+    coord_sf(crs = crs, xlim = xlims, ylim = ylims) +
+    labs(caption = paste0("Natural Earth and ICES VMS Data \nVMS data updated ", data_update_date)) +
+    ggtitle(
+      paste0("Swept Area Ratio ", paste(yr - 3, yr, sep = "-")),
+      subtitle = paste0(ecoregion_name, ": ", stringr::str_to_title(sar_layer), " layer")
+    )
+  if (sar_layer == "all") {
+    p <- p +
+      facet_wrap(~layer, labeller = labeller(
+        layer = c(surface = "Surface", subsurface = "Subsurface")
+      )) +
+      theme(strip.text = element_text(size = 11)) +
+      ggtitle(
+        paste0("Swept Area Ratio ", paste(yr - 3, yr, sep = "-")),
+        subtitle = paste0(ecoregion_name, ": Surface and Subsurface layers")
+      )
+  }
+  p
+}
+
+zip_sf <- function(dat, directory, zip_name, fname) {
+  td <- tempfile("vms_shapefile_")
+  dir.create(td)
+  on.exit(unlink(td, recursive = TRUE), add = TRUE)
+  sf::write_sf(dat, file.path(td, paste0(fname, ".shp")))
+  files <- list.files(td, full.names = TRUE)
+  zip::zipr(file.path(directory, paste0(zip_name, ".zip")), files)
+}
+
+get_vms_map <- function(ecoregion, fetch, year) {
+  dat <- fetch(ecoregion, year = year)
+  if (is.null(dat)) {
+    stop("VMS request failed for ", ecoregion,
+         ". Check the API response and your local ICES token.")
+  }
+  if (!is.data.frame(dat)) {
+    stop("Unexpected VMS response for ", ecoregion, ": expected a data frame.")
+  }
+  if (nrow(dat) == 0) {
+    message("No VMS data returned for ", ecoregion, " in ", year)
+  }
+  dat
+}
+
+as_vms_sf <- function(dat) {
+  if (nrow(dat) == 0) {
+    return(st_sf(dat, geometry = st_sfc(crs = 4326)))
+  }
+  dat %>%
+    mutate(geometry = st_as_sfc(wkt, crs = 4326)) %>%
+    select(-wkt) %>%
+    st_sf()
+}
+
+wrangle_effort <- function(effort_map) {
+  if (nrow(effort_map) == 0) {
+    return(effort_map)
+  }
+  gears <- c("Static", "Midwater", "Otter", "Demersal seine", "Dredge", "Beam")
+  effort_map %>%
+    filter(fishing_category_FO %in% gears) %>%
+    mutate(
+      fishing_category_FO = recode(
+        fishing_category_FO,
+        Static = "Static gears",
+        Midwater = "Pelagic trawls and seines",
+        Otter = "Bottom otter trawls",
+        `Demersal seine` = "Bottom seines",
+        Dredge = "Dredges",
+        Beam = "Beam trawls"
+      ),
+      mw_fishinghours = as.numeric(mw_fishinghours)
+    ) %>%
+    filter(!is.na(mw_fishinghours), mw_fishinghours != 0)
+}
+
+wrangle_sar <- function(dat) {
+  dat <- as_vms_sf(dat)
+  if (nrow(dat) == 0) {
+    return(dat)
+  }
+  dat %>%
+    tidyr::pivot_longer(
+      cols = c(surface_sar, subsurface_sar),
+      values_to = "sar", names_to = "layer"
+    ) %>%
+    mutate(layer = recode(layer, surface_sar = "surface",
+                          subsurface_sar = "subsurface"))
+}
+
+check_vms_outputs <- function(effort_maps, sar_maps, plot_directory, data_directory,
+                               width, height, date_tag) {
+  expected_pngs <- character()
+  expected_archives <- character()
+  maps <- list(effort = effort_maps, sar = sar_maps)
+  for (type in names(maps)) {
+    for (region in names(maps[[type]])) {
+      dat <- maps[[type]][[region]]
+      if (nrow(dat) == 0) {
+        next
+      }
+      acronym <- get_ecoregion_acronym(region)
+      if (is.na(acronym)) {
+        stop("Unknown ecoregion: ", region)
+      }
+      archive_name <- paste0("vms_", type, "_", acronym)
+      archive <- file.path(data_directory, paste0(archive_name, ".zip"))
+      if (!file.exists(archive)) {
+        stop("Missing VMS archive: ", archive)
+      }
+      entries <- zip::zip_list(archive)$filename
+      required <- paste0(archive_name, "_", date_tag, ".", c("shp", "shx", "dbf", "prj"))
+      if (!all(required %in% entries)) {
+        stop("Missing shapefile components or incorrect date tag in: ", archive)
+      }
+      expected_archives <- c(expected_archives, archive)
+      if (type == "effort") {
+        values <- dat$mw_fishinghours
+        categories <- dat$fishing_category_FO
+      } else {
+        values <- as.numeric(dat$sar)
+        categories <- tolower(dat$layer)
+      }
+      categories <- unique(categories[is.finite(values) & values > 0])
+      if (length(categories) == 0) {
+        next
+      }
+      names <- gsub(" ", "_", tolower(c("all", categories)))
+      expected_pngs <- c(expected_pngs, file.path(
+        plot_directory, paste0(acronym, "_", type, "_", names, ".png")
+      ))
+    }
+  }
+  if (length(expected_pngs) == 0 || length(expected_archives) == 0) {
+    stop("No VMS outputs expected: check the downloaded datasets.")
+  }
+  for (path in expected_pngs) {
+    if (!file.exists(path) || file.info(path)$size < 24) {
+      stop("Missing or empty VMS plot: ", path)
+    }
+    dimensions <- read_vms_png_dimensions(path)
+    if (!identical(dimensions, as.integer(c(width, height)))) {
+      stop("Incorrect PNG dimensions in: ", path)
+    }
+  }
+  message("Verified ", length(expected_pngs), " PNGs and ",
+          length(expected_archives), " shapefile archives.")
+  invisible(list(plots = expected_pngs, archives = expected_archives))
+}
+
+read_vms_png_dimensions <- function(path) {
+  con <- file(path, "rb")
+  on.exit(close(con), add = TRUE)
+  signature <- readBin(con, "raw", n = 8)
+  if (!identical(signature, as.raw(c(137, 80, 78, 71, 13, 10, 26, 10)))) {
+    stop("Invalid PNG file: ", path)
+  }
+  seek(con, 16)
+  readBin(con, integer(), n = 2, size = 4, endian = "big")
+}
+
 #' Map status values to ICES status icons
 #'
 #' Converts status codes (e.g. `"GREEN"`, `"RED"`, `"ORANGE"`, `"GREY"`)

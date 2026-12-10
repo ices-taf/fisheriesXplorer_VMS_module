@@ -3,13 +3,7 @@ library(sf)
 library(ggplot2)
 
 local({
-  script <- parse(file = file.path("boot", "initial", "data", "vms.R"))
-  for (expr in script) {
-    if (is.call(expr) && identical(expr[[1]], as.name("<-")) &&
-        is.call(expr[[3]]) && identical(expr[[3]][[1]], as.name("function"))) {
-      eval(expr)
-    }
-  }
+  source("utilities.R", local = TRUE)
 
   expect_error <- function(expr, pattern) {
     error <- tryCatch(force(expr), error = identity)
@@ -62,6 +56,36 @@ local({
     list(sar_data = sar, sar_layer = "subsurface"), plot_args
   ))))
 
+  index <- vms_plot_index(
+    list("Greater North Sea" = effort),
+    list("Greater North Sea" = sar)
+  )
+  stopifnot(
+    nrow(index) == 4,
+    setequal(index$filename, c(
+      "NrS_effort_all.png", "NrS_effort_bottom_otter_trawls.png",
+      "NrS_sar_all.png", "NrS_sar_surface.png"
+    ))
+  )
+  config <- list(ecoregions = "Greater North Sea", sar_exclusions = character())
+  snapshot <- list(
+    effort = list("Greater North Sea" = data.frame(
+      fishing_category_FO = "Otter", mw_fishinghours = 1, wkt = polygon
+    )),
+    sar = list("Greater North Sea" = data.frame(
+      surface_sar = 2, subsurface_sar = 1, wkt = polygon
+    )),
+    land = shape, config = config, provenance = list()
+  )
+  stopifnot(validate_vms_snapshot(snapshot, config))
+  expect_error(validate_vms_snapshot(snapshot, c(config, year = 2025)), "settings differ")
+  incomplete <- snapshot
+  incomplete$effort <- list()
+  expect_error(validate_vms_snapshot(incomplete, config), "missing configured ecoregions")
+  incomplete <- snapshot
+  incomplete$sar[[1]]$surface_sar <- NULL
+  expect_error(validate_vms_snapshot(incomplete, config), "Invalid sar response")
+
   td <- tempfile("vms_test_")
   dir.create(td)
   on.exit(unlink(td, recursive = TRUE), add = TRUE)
@@ -84,5 +108,78 @@ local({
   ggsave(file.path(td, "sar.png"), sar_plot, device = ragg::agg_png,
          width = 1300, height = 1000, units = "px", dpi = 144)
   stopifnot(all(file.info(file.path(td, c("effort.png", "sar.png")))$size > 0))
+
+  effort_output <- file.path(td, "NrS_effort_all.png")
+  sar_output <- file.path(td, "NrS_sar_all.png")
+  file.copy(file.path(td, "effort.png"), effort_output)
+  file.copy(file.path(td, "effort.png"), file.path(td, "NrS_effort_bottom_otter_trawls.png"))
+  file.copy(file.path(td, "sar.png"), sar_output)
+  file.copy(file.path(td, "sar.png"), file.path(td, "NrS_sar_surface.png"))
+  zip_sf(effort, td, "vms_effort_NrS", "vms_effort_NrS_Nov-25")
+  zip_sf(sar, td, "vms_sar_NrS", "vms_sar_NrS_Nov-25")
+  output_args <- list(
+    effort_maps = list("Greater North Sea" = effort),
+    sar_maps = list("Greater North Sea" = sar),
+    plot_directory = td, data_directory = td,
+    width = 1300, height = 1000, date_tag = "Nov-25"
+  )
+  verified <- do.call(check_vms_outputs, output_args)
+  stopifnot(length(verified$plots) == 4, length(verified$archives) == 2)
+  output_args$date_tag <- "Nov-26"
+  expect_error(do.call(check_vms_outputs, output_args), "incorrect date tag")
+  output_args$date_tag <- "Nov-25"
+  output_args$width <- 999
+  expect_error(do.call(check_vms_outputs, output_args), "Incorrect PNG dimensions")
+  output_args$width <- 1300
+  file.remove(effort_output)
+  expect_error(do.call(check_vms_outputs, output_args), "Missing or empty VMS plot")
+
+  # Exercise the disk-only stage contracts in separate R processes.
+  project <- file.path(td, "pipeline")
+  boot_data <- file.path(project, "boot", "data")
+  dir.create(file.path(boot_data, "config"), recursive = TRUE)
+  dir.create(file.path(boot_data, "vms"))
+  stages <- c("data.R", "model.R", "output.R", "report.R")
+  stopifnot(all(file.copy(c("utilities.R", stages), project)))
+  fixture_config <- list(
+    year = 2025, update_label = "November 2026", date_tag = "Nov-26",
+    width = 400, height = 300, dpi = 72, crs = 4326,
+    ecoregions = "Greater North Sea", sar_exclusions = character()
+  )
+  writeLines(c("vms_config <-", capture.output(dput(fixture_config))),
+             file.path(boot_data, "config", "settings.R"))
+  snapshot$config <- fixture_config
+  snapshot$provenance <- list(session = capture.output(sessionInfo()))
+  snapshot_file <- file.path(boot_data, "vms", "snapshot.rds")
+  saveRDS(snapshot, snapshot_file)
+  input_hash <- tools::md5sum(snapshot_file)
+  boundary <- st_sf(Ecoregion = "Greater North Sea", geometry = st_geometry(shape))
+  st_write(boundary, file.path(boot_data, "shape_eco_simplified.shp"), quiet = TRUE)
+  st_write(boundary, file.path(boot_data, "world_map_simplified.shp"), quiet = TRUE)
+  local({
+    oldwd <- setwd(project)
+    on.exit(setwd(oldwd), add = TRUE)
+    executable <- file.path(
+      R.home(), "bin", if (.Platform$OS.type == "windows") "Rscript.exe" else "Rscript"
+    )
+    for (stage in stages) {
+      result <- system2(executable, c("--vanilla", shQuote(stage)),
+                        stdout = TRUE, stderr = TRUE)
+      if (!is.null(attr(result, "status")) && attr(result, "status") != 0) {
+        stop("Independent ", stage, " failed:\n", paste(result, collapse = "\n"))
+      }
+    }
+    manifest <- read.csv(file.path("report", "manifest.csv"))
+    stopifnot(nrow(manifest) == 7, all(file.exists(manifest$path)))
+    writeLines("corrupt", manifest$path[1])
+    failure <- suppressWarnings(system2(
+      executable, c("--vanilla", "report.R"),
+      stdout = TRUE, stderr = TRUE
+    ))
+    stopifnot(attr(failure, "status") != 0,
+              any(grepl("Output checksums differ", failure)))
+  })
+  stopifnot(identical(tools::md5sum(snapshot_file), input_hash))
+
   cat("VMS regression checks passed\n")
 })
